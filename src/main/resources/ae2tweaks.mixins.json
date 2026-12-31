@@ -1,27 +1,25 @@
-
 {
   "required": true,
   "minVersion": "0.8",
-  "package": "com.fxd927.ae2tweaks.mixin",
-  "refmap": "ae2tweaks.refmap.json",
-  "compatibilityLevel": "JAVA_17",
+  "package": "fixdol.ae2tweaks.mixin",
+  "compatibilityLevel": "JAVA_21",
   "mixins": [
-    "MixinAbstractPortableCell",
-    "MixinColorApplicatorItem",
-    "MixinFormationPlanePart",
-    "MixinInscriberBlockEntity",
+    "MixinAEProcessingPattern",
+    "MixinCondenserBlockEntity",
+    "MixinCondenserMenu",
     "MixinIOBusPart",
     "MixinIOPortBlockEntity",
-    "MixinMatterCannonItem",
+    "MixinInscriberBlockEntity",
     "MixinMolecularAssemblerBlockEntity",
-    "MixinStorageBusPort",
-    "MixinUpgrades",
-    "MixinVibrationChamberBlockEntity",
-    "MixinWirelessTerminalItem"
+    "MixinPatternEncodingLogic",
+    "MixinPatternEncodingTermMenu",
+    "MixinUpgradeInventories",
+    "MixinUpgrades"
   ],
   "client": [
-  ],
-  "server": [
+    "client.MixinCondenserScreen",
+    "client.MixinProcessingEncodingPanel",
+    "client.MixinStonecuttingEncodingPanel"
   ],
   "injectors": {
     "defaultRequire": 1
