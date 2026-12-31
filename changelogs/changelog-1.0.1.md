@@ -7,3 +7,4 @@
 - Pattern Encoding Terminal: choose a tag for each ingredient of a processing pattern (hover it and press T), and a substitution button for stonecutting.
 - Fixed machines not getting faster with more cards than AE2 allows.
 - Config screen in Mods > AE2 Tweaks > Config.
+
