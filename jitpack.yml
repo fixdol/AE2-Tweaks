@@ -1,0 +1,7 @@
+# BUILDS THE JARS JITPACK SERVES TO THE MODS THAT COMPILE AGAINST AE2 TWEAKS
+jdk:
+  - openjdk17
+# A TAG v<mcversion>-<modversion>-<loader> (EXAMPLE v1.20.1-1.0.1-Forge) IS SERVED AS
+# com.github.fixdol:AE2-Tweaks:<tag>
+install:
+  - ./gradlew publishToMavenLocal -x test

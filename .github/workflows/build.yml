@@ -6,8 +6,8 @@ name: Build and release
 #
 #  - [release] releases mod_version, if it has no GitHub Release yet: the tag
 #    v<mod_version>+mc<minecraft_version>, a GitHub Release with the jars and
-#    changelogs/changelog-<mod_version>.md as its text, and every module on
-#    Maven (the repository in MAVEN_REPOSITORY, which GitHub Pages serves).
+#    changelogs/changelog-<mod_version>.md as its text. JitPack builds that
+#    tag on demand (jitpack.yml).
 #  - [curseforge] does the same and uploads the jars of that release to
 #    CurseForge, and [modrinth] to Modrinth. [curseforge beta] and
 #    [curseforge alpha] set the release type.
@@ -51,12 +51,6 @@ on:
 permissions:
   contents: read
 
-# The Maven repository of all our mods, on its main branch. Writing to it needs
-# the MAVEN_TOKEN secret: a fine-grained token with "Contents: read and write"
-# on that repository only, as a workflow's own token cannot leave this one.
-env:
-  MAVEN_REPOSITORY: NadienDevMC/maven
-
 # Actions are pinned by commit SHA, with the version in a comment: a tag can be
 # moved to other code by whoever controls the action's repository, a commit
 # cannot. Dependabot updates both together.
@@ -78,10 +72,8 @@ jobs:
       mod_version: ${{ steps.gradle_props.outputs.mod_version }}
       minecraft_version: ${{ steps.gradle_props.outputs.minecraft_version }}
       java_version: ${{ steps.gradle_props.outputs.java_version }}
-      group_path: ${{ steps.gradle_props.outputs.group_path }}
       tag: ${{ steps.plan.outputs.tag }}
       release: ${{ steps.plan.outputs.release }}
-      maven: ${{ steps.plan.outputs.maven }}
       prerelease: ${{ steps.plan.outputs.prerelease }}
     steps:
       - name: Checkout
@@ -100,7 +92,6 @@ jobs:
           [ -n "$mc" ] || { echo "mcversion not found in gradle.properties"; exit 1; }
           echo "minecraft_version=$mc" >> "$GITHUB_OUTPUT"
           echo "jar_name=$(grep -E "^mod_name=" gradle.properties | head -n1 | cut -d= -f2- | tr -d "[:space:]")" >> "$GITHUB_OUTPUT"
-          echo "group_path=$(grep -E "^mod_group_id=" gradle.properties | head -n1 | cut -d= -f2- | tr -d "[:space:]" | tr . /)" >> "$GITHUB_OUTPUT"
           # Spaces kept: it is a display name.
           mod_name=$(grep -E "^mod_named=" gradle.properties | head -n1 | cut -d= -f2- | sed 's/[[:space:]]*$//')
           echo "mod_name=$mod_name" >> "$GITHUB_OUTPUT"
@@ -122,12 +113,8 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          MOD_ID: ${{ steps.gradle_props.outputs.mod_id }}
           MOD_VERSION: ${{ steps.gradle_props.outputs.mod_version }}
           MC: ${{ steps.gradle_props.outputs.minecraft_version }}
-          GROUP_PATH: ${{ steps.gradle_props.outputs.group_path }}
-          # Only whether it is there: the build must not see the token.
-          HAS_MAVEN_TOKEN: ${{ secrets.MAVEN_TOKEN != '' }}
           # The publish-curseforge and publish-modrinth jobs look for theirs in
           # the same way, so that what they upload is always released.
           PUBLISH: >-
@@ -140,7 +127,6 @@ jobs:
           version="$MC-$MOD_VERSION-Forge"
           tag="v$version"
           release=false
-          maven=false
 
           case "$PUBLISH:$GITHUB_EVENT_NAME:$GITHUB_REF" in
             true:push:refs/heads/Neo/* | true:workflow_dispatch:refs/heads/Neo/*)
@@ -169,26 +155,6 @@ jobs:
                 fi
               fi
 
-              # Also when the release is there but Maven failed after it, and
-              # then only from the same commit: both must have the same jars.
-              pom="$GROUP_PATH/$MOD_ID/$version/$MOD_ID-$version.pom"
-              status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
-                "$GITHUB_API_URL/repos/$MAVEN_REPOSITORY/contents/${pom//+/%2B}?ref=main")
-              case "$status" in
-                200) ;;
-                404)
-                  if [ "$release" = true ] || [ "$tagged" = "$GITHUB_SHA" ]; then
-                    maven=true
-                  else
-                    echo "::warning::$version is released but not in $MAVEN_REPOSITORY. Re-run the run of its commit ($tagged)."
-                  fi
-                  ;;
-                *) echo "::error::Could not check whether $version is in $MAVEN_REPOSITORY (HTTP $status)."; exit 1 ;;
-              esac
-              if [ "$maven" = true ] && [ "$HAS_MAVEN_TOKEN" != true ]; then
-                echo "::error::The MAVEN_TOKEN secret is missing: without it $version cannot be added to $MAVEN_REPOSITORY."
-                exit 1
-              fi
               ;;
           esac
 
@@ -202,7 +168,6 @@ jobs:
           {
             echo "tag=$tag"
             echo "release=$release"
-            echo "maven=$maven"
             echo "prerelease=$prerelease"
           } | tee -a "$GITHUB_OUTPUT"
 
@@ -260,27 +225,6 @@ jobs:
           retention-days: 14
           if-no-files-found: error
           overwrite: true # by a re-run of this job
-
-      # The Maven files (the publishing block of build.gradle writes them to
-      # repo/), for the maven job below.
-      - name: Publish to a folder
-        if: ${{ steps.plan.outputs.maven == 'true' }}
-        env:
-          JAVA: ${{ steps.gradle_props.outputs.java_version }}
-        run: |
-          set -euo pipefail
-          ./gradlew publish "-Porg.gradle.java.installations.fromEnv=JAVA_HOME_${JAVA}_${RUNNER_ARCH}"
-          mv repo maven-new
-
-      - name: Upload the Maven files
-        if: ${{ steps.plan.outputs.maven == 'true' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: maven
-          path: maven-new/
-          retention-days: 14
-          if-no-files-found: error
-          overwrite: true
 
   # The tag and the GitHub Release. Apart from the build -- Gradle, its plugins
   # and every dependency it downloads -- which must not run with a token that
@@ -347,121 +291,6 @@ jobs:
             fi
             exit 1
           fi
-
-  # Adds this version to MAVEN_REPOSITORY, a Maven repository kept as plain files
-  # that GitHub Pages serves (https://<owner>.github.io/<repo>/), for mods that
-  # compile against this one. Every mod and Minecraft version goes in that one
-  # repository. Apart from the build, which must not run with a token that can
-  # write.
-  maven:
-    needs: [build, release]
-    # Without a release job there was a release already, and only this was left.
-    if: >-
-      ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.maven == 'true'
-      && (needs.release.outputs.this_commit == 'true' && needs.release.result == 'success'
-      || needs.release.result == 'skipped') }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read # MAVEN_TOKEN is what pushes
-    env:
-      MOD_ID: ${{ needs.build.outputs.mod_id }}
-      MOD_NAME: ${{ needs.build.outputs.mod_name }}
-      MOD_VERSION: ${{ needs.build.outputs.mod_version }}
-      MC_VERSION: ${{ needs.build.outputs.minecraft_version }}
-      GROUP_PATH: ${{ needs.build.outputs.group_path }}
-    steps:
-      - name: Checkout the Maven repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ env.MAVEN_REPOSITORY }}
-          ref: main
-          token: ${{ secrets.MAVEN_TOKEN }}
-          path: maven
-
-      - name: Download the Maven files
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: maven
-          path: maven-new
-
-      # A version already there is left as it was, so a re-run skips it:
-      # Maven caches what it downloads, and a changed jar under an old
-      # version would reach some builds and not others.
-      #
-      # Releases of several mods or Minecraft versions can push at once, and each
-      # push after the first is refused. Then this one starts again on top of what
-      # they published. No concurrency group instead: one keeps a single
-      # release waiting, and cancels any other.
-      - name: Push to the Maven repository
-        working-directory: maven
-        run: |
-          set -euo pipefail
-          version="$MC_VERSION-$MOD_VERSION-Forge"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          for attempt in 1 2 3 4 5; do
-            for dir in "$GROUP_PATH/$MOD_ID/$version"; do
-              if [ -d "$dir" ]; then
-                echo "::warning::$version is already in $MAVEN_REPOSITORY ($dir): left as it was."
-                exit 0
-              fi
-            done
-
-            for new in ../maven-new/"$GROUP_PATH/$MOD_ID"/; do
-              module="$GROUP_PATH/$(basename "$new")"
-              mkdir -p "$module"
-              cp -r "$new$version" "$module/"
-              # The list of versions: this one is added to those there, as
-              # maven-publish does.
-              metadata="$module/maven-metadata.xml"
-              if [ -f "$metadata" ]; then
-                sed -i \
-                  -e "s|<latest>.*</latest>|<latest>$version</latest>|" \
-                  -e "s|<release>.*</release>|<release>$version</release>|" \
-                  -e "s|<lastUpdated>.*</lastUpdated>|<lastUpdated>$(date -u +%Y%m%d%H%M%S)</lastUpdated>|" \
-                  -e "s|^\( *\)</versions>|\1  <version>$version</version>\n&|" \
-                  "$metadata"
-              else
-                cp "$new/maven-metadata.xml" "$metadata"
-              fi
-              grep -qF "<version>$version</version>" "$metadata" || { echo "::error::Could not add $version to $metadata"; exit 1; }
-              for sum in md5 sha1 sha256 sha512; do
-                printf '%s' "$("${sum}sum" < "$metadata" | cut -d' ' -f1)" > "$metadata.$sum"
-              done
-            done
-
-            git add -A
-            git commit -q -m "Publish $MOD_NAME $MOD_VERSION for Minecraft $MC_VERSION"
-            if git push origin HEAD:main; then
-              exit 0
-            fi
-            echo "Push refused (attempt $attempt of 5): starting again on top of what was published meanwhile"
-            sleep $((attempt * 5))
-            git fetch -q origin main
-            git reset -q --hard FETCH_HEAD
-          done
-          echo "::error::Could not push to $MAVEN_REPOSITORY after 5 attempts."
-          exit 1
-
-      # GitHub's documentation says that a push from a workflow does not update
-      # Pages, although it usually does: so it is checked, not assumed.
-      - name: Check that GitHub Pages serves it
-        run: |
-          set -euo pipefail
-          version="$MC_VERSION-$MOD_VERSION-Forge"
-          owner="${MAVEN_REPOSITORY%/*}"
-          pages="https://${owner,,}.github.io/${MAVEN_REPOSITORY#*/}"
-          pom=$(cd maven && ls "$GROUP_PATH/$MOD_ID/$version"/*.pom | head -n1)
-          for _ in $(seq 40); do
-            if curl -fsS -o /dev/null "$pages/$pom" 2> /dev/null; then
-              echo "$version is at $pages/"
-              exit 0
-            fi
-            sleep 15
-          done
-          echo "::error::$version is in $MAVEN_REPOSITORY, but GitHub Pages does not serve it yet. Push any commit there by hand, or save its settings again (Settings > Pages), and re-run this job."
-          exit 1
 
   # Publishes the jars to CurseForge only when the pushed commit message
   # contains [curseforge], optionally with a release type ([curseforge beta],
