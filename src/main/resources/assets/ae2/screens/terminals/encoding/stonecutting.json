@@ -1,0 +1,21 @@
+{
+  "__comment": "AE2's file plus the substitution button of AE2 Tweaks",
+  "$schema": "../../schema.json",
+  "slots": {
+    "STONECUTTING_INPUT": {
+      "left": 15,
+      "bottom": 140
+    }
+  },
+  "widgets": {
+    "stonecuttingPatternModeScrollbar": {
+      "left": 117,
+      "bottom": 154,
+      "height": 44
+    },
+    "stonecuttingSubstitutions": {
+      "left": 14,
+      "bottom": 151
+    }
+  }
+}
