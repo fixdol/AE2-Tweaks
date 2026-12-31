@@ -1,24 +1,727 @@
-name: Build
+name: Build and release
 
-on: [push, pull_request]
+# Everything in one workflow. Every push is built and checked, and nothing else.
+# To publish, on a Neo/<minecraft_version> branch, write one of these in the
+# message of the last commit pushed, or run it by hand. If all the checks pass:
+#
+#  - [release] releases mod_version, if it has no GitHub Release yet: the tag
+#    v<mod_version>+mc<minecraft_version>, a GitHub Release with the jars and
+#    changelogs/changelog-<mod_version>.md as its text, and every module on
+#    Maven (the repository in MAVEN_REPOSITORY, which GitHub Pages serves).
+#  - [curseforge] does the same and uploads the jars of that release to
+#    CurseForge, and [modrinth] to Modrinth. [curseforge beta] and
+#    [curseforge alpha] set the release type.
+#
+# Anywhere in the message counts: do not write them to talk about them.
+#
+# What is already published is never published again, so any run can be
+# repeated.
+#
+# One branch per Minecraft version (Neo/1.21.1, Neo/26.3...), each
+# a single loader module (Forge on 1.20.1). This file reads the versions from
+# gradle.properties, so it is the same on every branch.
+on:
+  push:
+    branches:
+      - "**"
+    # Everything but the documentation. A changelog does count: it can be the
+    # last commit before a release.
+    paths:
+      - "**"
+      - "!**.md"
+      - "!LICENSE"
+      - "changelogs/**"
+  pull_request:
+  # Run by hand (Actions > Build and release > Run workflow) to publish what is
+  # already pushed: an empty [curseforge] commit changes no files, so nothing
+  # runs for it. With both on "none" it only releases, as [release] does.
+  workflow_dispatch:
+    inputs:
+      curseforge:
+        description: "Publish to CurseForge as"
+        type: choice
+        options: [none, release, beta, alpha]
+        default: none
+      modrinth:
+        description: "Publish to Modrinth as"
+        type: choice
+        options: [none, release, beta, alpha]
+        default: none
 
+permissions:
+  contents: read
+
+# The Maven repository of all our mods, on its main branch. Writing to it needs
+# the MAVEN_TOKEN secret: a fine-grained token with "Contents: read and write"
+# on that repository only, as a workflow's own token cannot leave this one.
+env:
+  MAVEN_REPOSITORY: NadienDevMC/maven
+
+# Actions are pinned by commit SHA, with the version in a comment: a tag can be
+# moved to other code by whoever controls the action's repository, a commit
+# cannot. Dependabot updates both together.
 jobs:
   build:
+    # A pull request from a branch of this repository (Dependabot's
+    # dependabot/..., or your own) was already built by the push of that
+    # branch, and the pull request shows that run, since it is the same commit:
+    # only one from a fork, which pushes nowhere here, is built as a pull
+    # request. Without this, each of those is built twice.
+    if: >-
+      ${{ github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name != github.repository }}
     runs-on: ubuntu-latest
+    outputs:
+      mod_id: ${{ steps.gradle_props.outputs.mod_id }}
+      mod_name: ${{ steps.gradle_props.outputs.mod_name }}
+      jar_name: ${{ steps.gradle_props.outputs.jar_name }}
+      mod_version: ${{ steps.gradle_props.outputs.mod_version }}
+      minecraft_version: ${{ steps.gradle_props.outputs.minecraft_version }}
+      java_version: ${{ steps.gradle_props.outputs.java_version }}
+      group_path: ${{ steps.gradle_props.outputs.group_path }}
+      tag: ${{ steps.plan.outputs.tag }}
+      release: ${{ steps.plan.outputs.release }}
+      maven: ${{ steps.plan.outputs.maven }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          fetch-tags: true
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup JDK 17
-        uses: actions/setup-java@v4
-        with:
-          java-version: '17'
-          distribution: 'temurin'
+      - name: Read mod properties
+        id: gradle_props
+        run: |
+          set -euo pipefail
+          for key in mod_id mod_version java_version; do
+            value=$(grep -E "^$key=" gradle.properties | head -n1 | cut -d= -f2- | tr -d '[:space:]')
+            [ -n "$value" ] || { echo "$key not found in gradle.properties"; exit 1; }
+            echo "$key=$value" >> "$GITHUB_OUTPUT"
+          done
+          mc=$(grep -E "^mcversion=" gradle.properties | head -n1 | cut -d= -f2- | tr -d "[:space:]")
+          [ -n "$mc" ] || { echo "mcversion not found in gradle.properties"; exit 1; }
+          echo "minecraft_version=$mc" >> "$GITHUB_OUTPUT"
+          echo "jar_name=$(grep -E "^mod_name=" gradle.properties | head -n1 | cut -d= -f2- | tr -d "[:space:]")" >> "$GITHUB_OUTPUT"
+          echo "group_path=$(grep -E "^mod_group_id=" gradle.properties | head -n1 | cut -d= -f2- | tr -d "[:space:]" | tr . /)" >> "$GITHUB_OUTPUT"
+          # Spaces kept: it is a display name.
+          mod_name=$(grep -E "^mod_named=" gradle.properties | head -n1 | cut -d= -f2- | sed 's/[[:space:]]*$//')
+          echo "mod_name=$mod_name" >> "$GITHUB_OUTPUT"
+          # The Java Gradle itself runs on, which can be newer than the one
+          # the mod is compiled for (Loom 1.19+ needs 25).
+          daemon=$(grep -E "^toolchainVersion=" gradle/gradle-daemon-jvm.properties 2> /dev/null | cut -d= -f2 | tr -d '[:space:]' || true)
+          echo "daemon_java_version=${daemon:-$(grep -E '^java_version=' gradle.properties | cut -d= -f2 | tr -d '[:space:]')}" >> "$GITHUB_OUTPUT"
 
-      - name: Build with Gradle
-        uses: gradle/actions/setup-gradle@v3
+      # Both JDKs: the one the mod is compiled for (java_version) and the one
+      # Gradle runs on. The last one listed becomes JAVA_HOME, so gradlew
+      # starts on the daemon's; the Build step points Gradle at the other.
+      # Without them, foojay downloads the right one mid-build: it works, but
+      # it re-downloads every run and turns an outage in someone else's
+      # service into a failed build.
+      # What this run has to publish, decided before the build: a missing
+      # changelog or a wrong tag should fail in twenty seconds, not in four
+      # minutes.
+      - name: Decide what to publish
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MOD_ID: ${{ steps.gradle_props.outputs.mod_id }}
+          MOD_VERSION: ${{ steps.gradle_props.outputs.mod_version }}
+          MC: ${{ steps.gradle_props.outputs.minecraft_version }}
+          GROUP_PATH: ${{ steps.gradle_props.outputs.group_path }}
+          # Only whether it is there: the build must not see the token.
+          HAS_MAVEN_TOKEN: ${{ secrets.MAVEN_TOKEN != '' }}
+          # The publish-curseforge and publish-modrinth jobs look for theirs in
+          # the same way, so that what they upload is always released.
+          PUBLISH: >-
+            ${{ github.event_name == 'workflow_dispatch'
+            || contains(github.event.head_commit.message, '[release]')
+            || contains(github.event.head_commit.message, '[curseforge')
+            || contains(github.event.head_commit.message, '[modrinth') }}
+        run: |
+          set -euo pipefail
+          version="$MC-$MOD_VERSION-Forge"
+          tag="v$version"
+          release=false
+          maven=false
+
+          case "$PUBLISH:$GITHUB_EVENT_NAME:$GITHUB_REF" in
+            true:push:refs/heads/Neo/* | true:workflow_dispatch:refs/heads/Neo/*)
+              # Only a 404 means that there is no release: any other error
+              # stops here. A "+" in a URL has to be written as %2B.
+              status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
+                "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/${tag//+/%2B}")
+              case "$status" in
+                200) ;;
+                404) release=true ;;
+                *) echo "::error::Could not check whether $tag is released (HTTP $status)."; exit 1 ;;
+              esac
+
+              # The commit of the tag, if there is one. An annotated tag has a
+              # second line, ending in ^{}, with the commit.
+              tagged=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n1 | cut -f1)
+
+              if [ "$release" = true ]; then
+                if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
+                  echo "::error::$tag has no release, but its tag is on another commit ($tagged). Re-run the run of that commit, or delete the tag."
+                  exit 1
+                fi
+                if [ ! -s "changelogs/changelog-$MOD_VERSION.md" ]; then
+                  echo "::error::changelogs/changelog-$MOD_VERSION.md is missing or empty. Write it to release $MOD_VERSION."
+                  exit 1
+                fi
+              fi
+
+              # Also when the release is there but Maven failed after it, and
+              # then only from the same commit: both must have the same jars.
+              pom="$GROUP_PATH/$MOD_ID/$version/$MOD_ID-$version.pom"
+              status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
+                "$GITHUB_API_URL/repos/$MAVEN_REPOSITORY/contents/${pom//+/%2B}?ref=main")
+              case "$status" in
+                200) ;;
+                404)
+                  if [ "$release" = true ] || [ "$tagged" = "$GITHUB_SHA" ]; then
+                    maven=true
+                  else
+                    echo "::warning::$version is released but not in $MAVEN_REPOSITORY. Re-run the run of its commit ($tagged)."
+                  fi
+                  ;;
+                *) echo "::error::Could not check whether $version is in $MAVEN_REPOSITORY (HTTP $status)."; exit 1 ;;
+              esac
+              if [ "$maven" = true ] && [ "$HAS_MAVEN_TOKEN" != true ]; then
+                echo "::error::The MAVEN_TOKEN secret is missing: without it $version cannot be added to $MAVEN_REPOSITORY."
+                exit 1
+              fi
+              ;;
+          esac
+
+          # A hyphen in the mod version marks a prerelease (1.0.0-beta.1), but
+          # not the one of -ce.<number>.
+          case "${MOD_VERSION%-ce.*}" in
+            *-*) prerelease=true ;;
+            *)   prerelease=false ;;
+          esac
+
+          {
+            echo "tag=$tag"
+            echo "release=$release"
+            echo "maven=$maven"
+            echo "prerelease=$prerelease"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Set up JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          arguments: build
+          java-version: |
+            ${{ steps.gradle_props.outputs.java_version }}
+            ${{ steps.gradle_props.outputs.daemon_java_version }}
+          distribution: "temurin"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      # setup-java leaves each JDK in JAVA_HOME_<version>_<arch>, where Gradle
+      # does not look for toolchains on its own. RUNNER_ARCH (X64, ARM64) is
+      # that suffix, so an ARM runner works too.
+      - name: Build
+        env:
+          JAVA: ${{ steps.gradle_props.outputs.java_version }}
+        run: ./gradlew build "-Porg.gradle.java.installations.fromEnv=JAVA_HOME_${JAVA}_${RUNNER_ARCH}"
+
+      # src/generated is committed: fails when a change to the data generators
+      # was pushed without what they write.
+      - name: Check the generated data is up to date
+        env:
+          JAVA: ${{ steps.gradle_props.outputs.java_version }}
+        run: |
+          set -euo pipefail
+          ./gradlew runData "-Porg.gradle.java.installations.fromEnv=JAVA_HOME_${JAVA}_${RUNNER_ARCH}"
+          test -d src/generated/resources/.cache
+          git add -A src/generated
+          git diff --cached --stat --exit-code -- src/generated
+
+      # Named exactly: a glob would also pick up any other jar.
+      - name: Collect jars
+        env:
+          JAR_NAME: ${{ steps.gradle_props.outputs.jar_name }}
+          MOD_VERSION: ${{ steps.gradle_props.outputs.mod_version }}
+          MC: ${{ steps.gradle_props.outputs.minecraft_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "build/libs/$JAR_NAME-$MC-$MOD_VERSION-Forge.jar" dist/
+          ls -l dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jars
+          path: dist/*.jar
+          retention-days: 14
+          if-no-files-found: error
+          overwrite: true # by a re-run of this job
+
+      # The Maven files (the publishing block of build.gradle writes them to
+      # repo/), for the maven job below.
+      - name: Publish to a folder
+        if: ${{ steps.plan.outputs.maven == 'true' }}
+        env:
+          JAVA: ${{ steps.gradle_props.outputs.java_version }}
+        run: |
+          set -euo pipefail
+          ./gradlew publish "-Porg.gradle.java.installations.fromEnv=JAVA_HOME_${JAVA}_${RUNNER_ARCH}"
+          mv repo maven-new
+
+      - name: Upload the Maven files
+        if: ${{ steps.plan.outputs.maven == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: maven
+          path: maven-new/
+          retention-days: 14
+          if-no-files-found: error
+          overwrite: true
+
+  # The tag and the GitHub Release. Apart from the build -- Gradle, its plugins
+  # and every dependency it downloads -- which must not run with a token that
+  # can write to this repository.
+  release:
+    needs: build
+    if: ${{ needs.build.outputs.release == 'true' }}
+    runs-on: ubuntu-latest
+    # Two pushes in a row can both find the version unreleased: the second one
+    # waits, and then finds the release of the first.
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write # needed to push the tag and create the release
+    outputs:
+      # Whether the release is of this commit, and not of another push.
+      this_commit: ${{ steps.release.outputs.this_commit }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jars
+          path: dist
+
+      - name: Create the tag and the release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          TITLE: ${{ needs.build.outputs.mod_name }} ${{ needs.build.outputs.mod_version }} for Minecraft ${{ needs.build.outputs.minecraft_version }}
+          NOTES: changelogs/changelog-${{ needs.build.outputs.mod_version }}.md
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          tagged=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n1 | cut -f1)
+          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::warning::$TAG was published meanwhile from another commit ($tagged): left as it was."
+            echo "this_commit=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "this_commit=true" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$tagged" ] && gh release view "$TAG" --json isDraft --jq .isDraft 2> /dev/null | grep -qx false; then
+            echo "$TAG is already released"
+            exit 0
+          fi
+
+          if [ -z "$tagged" ]; then
+            git tag "$TAG"
+            git push origin "refs/tags/$TAG"
+          fi
+
+          # gh publishes the release once every jar is uploaded. If it fails,
+          # the tag made here goes away, so that a new run starts clean.
+          if ! gh release create "$TAG" dist/*.jar --verify-tag --title "$TITLE" --notes-file "$NOTES" "--prerelease=$PRERELEASE"; then
+            echo "::error::Could not create the release of $TAG."
+            if [ -z "$tagged" ]; then
+              git push --delete origin "refs/tags/$TAG" \
+                || echo "::error::Could not delete tag $TAG: delete it by hand before running again."
+            fi
+            exit 1
+          fi
+
+  # Adds this version to MAVEN_REPOSITORY, a Maven repository kept as plain files
+  # that GitHub Pages serves (https://<owner>.github.io/<repo>/), for mods that
+  # compile against this one. Every mod and Minecraft version goes in that one
+  # repository. Apart from the build, which must not run with a token that can
+  # write.
+  maven:
+    needs: [build, release]
+    # Without a release job there was a release already, and only this was left.
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.maven == 'true'
+      && (needs.release.outputs.this_commit == 'true' && needs.release.result == 'success'
+      || needs.release.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # MAVEN_TOKEN is what pushes
+    env:
+      MOD_ID: ${{ needs.build.outputs.mod_id }}
+      MOD_NAME: ${{ needs.build.outputs.mod_name }}
+      MOD_VERSION: ${{ needs.build.outputs.mod_version }}
+      MC_VERSION: ${{ needs.build.outputs.minecraft_version }}
+      GROUP_PATH: ${{ needs.build.outputs.group_path }}
+    steps:
+      - name: Checkout the Maven repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.MAVEN_REPOSITORY }}
+          ref: main
+          token: ${{ secrets.MAVEN_TOKEN }}
+          path: maven
+
+      - name: Download the Maven files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: maven
+          path: maven-new
+
+      # A version already there is left as it was, so a re-run skips it:
+      # Maven caches what it downloads, and a changed jar under an old
+      # version would reach some builds and not others.
+      #
+      # Releases of several mods or Minecraft versions can push at once, and each
+      # push after the first is refused. Then this one starts again on top of what
+      # they published. No concurrency group instead: one keeps a single
+      # release waiting, and cancels any other.
+      - name: Push to the Maven repository
+        working-directory: maven
+        run: |
+          set -euo pipefail
+          version="$MC_VERSION-$MOD_VERSION-Forge"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          for attempt in 1 2 3 4 5; do
+            for dir in "$GROUP_PATH/$MOD_ID/$version"; do
+              if [ -d "$dir" ]; then
+                echo "::warning::$version is already in $MAVEN_REPOSITORY ($dir): left as it was."
+                exit 0
+              fi
+            done
+
+            for new in ../maven-new/"$GROUP_PATH/$MOD_ID"/; do
+              module="$GROUP_PATH/$(basename "$new")"
+              mkdir -p "$module"
+              cp -r "$new$version" "$module/"
+              # The list of versions: this one is added to those there, as
+              # maven-publish does.
+              metadata="$module/maven-metadata.xml"
+              if [ -f "$metadata" ]; then
+                sed -i \
+                  -e "s|<latest>.*</latest>|<latest>$version</latest>|" \
+                  -e "s|<release>.*</release>|<release>$version</release>|" \
+                  -e "s|<lastUpdated>.*</lastUpdated>|<lastUpdated>$(date -u +%Y%m%d%H%M%S)</lastUpdated>|" \
+                  -e "s|^\( *\)</versions>|\1  <version>$version</version>\n&|" \
+                  "$metadata"
+              else
+                cp "$new/maven-metadata.xml" "$metadata"
+              fi
+              grep -qF "<version>$version</version>" "$metadata" || { echo "::error::Could not add $version to $metadata"; exit 1; }
+              for sum in md5 sha1 sha256 sha512; do
+                printf '%s' "$("${sum}sum" < "$metadata" | cut -d' ' -f1)" > "$metadata.$sum"
+              done
+            done
+
+            git add -A
+            git commit -q -m "Publish $MOD_NAME $MOD_VERSION for Minecraft $MC_VERSION"
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "Push refused (attempt $attempt of 5): starting again on top of what was published meanwhile"
+            sleep $((attempt * 5))
+            git fetch -q origin main
+            git reset -q --hard FETCH_HEAD
+          done
+          echo "::error::Could not push to $MAVEN_REPOSITORY after 5 attempts."
+          exit 1
+
+      # GitHub's documentation says that a push from a workflow does not update
+      # Pages, although it usually does: so it is checked, not assumed.
+      - name: Check that GitHub Pages serves it
+        run: |
+          set -euo pipefail
+          version="$MC_VERSION-$MOD_VERSION-Forge"
+          owner="${MAVEN_REPOSITORY%/*}"
+          pages="https://${owner,,}.github.io/${MAVEN_REPOSITORY#*/}"
+          pom=$(cd maven && ls "$GROUP_PATH/$MOD_ID/$version"/*.pom | head -n1)
+          for _ in $(seq 40); do
+            if curl -fsS -o /dev/null "$pages/$pom" 2> /dev/null; then
+              echo "$version is at $pages/"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::$version is in $MAVEN_REPOSITORY, but GitHub Pages does not serve it yet. Push any commit there by hand, or save its settings again (Settings > Pages), and re-run this job."
+          exit 1
+
+  # Publishes the jars to CurseForge only when the pushed commit message
+  # contains [curseforge], optionally with a release type ([curseforge beta],
+  # [curseforge alpha]), or when the workflow is run by hand with a release
+  # type other than none. One upload per loader. The changelog is the English
+  # part of changelogs/changelog-<version>.md. Needs the CURSEFORGE_TOKEN
+  # secret and the CURSEFORGE_PROJECT_ID variable. Its own job, so only it gets
+  # write access.
+  publish-curseforge:
+    needs: [build, release]
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success'
+      && (needs.release.result == 'success' || needs.release.result == 'skipped')
+      && startsWith(github.ref, 'refs/heads/Neo/')
+      && ((github.event_name == 'push' && contains(github.event.head_commit.message, '[curseforge'))
+      || (github.event_name == 'workflow_dispatch' && inputs.curseforge != 'none')) }}
+    runs-on: ubuntu-latest
+    # One publish per branch and loader at a time: a push and a manual run
+    # together would both pass the tag check before either pushed its tag.
+    # Queued, never cancelled: an upload cut midway is worse than a second one
+    # that finds the tag and stops.
+    concurrency:
+      group: curseforge-${{ github.ref }}-${{ matrix.loader }}
+      cancel-in-progress: false
+    permissions:
+      contents: write # needed to push the curseforge-* tags
+    strategy:
+      # Each loader uploads on its own: one failing must not cancel the other,
+      # and a re-run then only uploads what is missing (see the tag check).
+      fail-fast: false
+      matrix:
+        loader: [forge]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The jars of the GitHub Release, not those of this run, which can have
+      # later changes: the same version is the same file everywhere.
+      - name: Download the released jar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          LOADER: ${{ matrix.loader }}
+          MOD_ID: ${{ needs.build.outputs.mod_id }}
+        run: gh release download "$TAG" --dir dist --pattern "*.jar"
+
+      - name: Publish to CurseForge
+        env:
+          CURSEFORGE_TOKEN: ${{ secrets.CURSEFORGE_TOKEN }}
+          CURSEFORGE_PROJECT_ID: ${{ vars.CURSEFORGE_PROJECT_ID }}
+          # The environments the mod runs in, as CurseForge names them. A
+          # client-only mod lists Client alone.
+          CURSEFORGE_SIDES: "Client,Server"
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          DISPATCH_TYPE: ${{ inputs.curseforge }}
+          MOD_ID: ${{ needs.build.outputs.mod_id }}
+          MOD_NAME: ${{ needs.build.outputs.mod_name }}
+          JAR_NAME: ${{ needs.build.outputs.jar_name }}
+          MOD_VERSION: ${{ needs.build.outputs.mod_version }}
+          MC: ${{ needs.build.outputs.minecraft_version }}
+          JAVA: ${{ needs.build.outputs.java_version }}
+          LOADER: ${{ matrix.loader }}
+        run: |
+          set -euo pipefail
+          : "${CURSEFORGE_TOKEN:?Add the CURSEFORGE_TOKEN secret to the repository}"
+          : "${CURSEFORGE_PROJECT_ID:?Add the CURSEFORGE_PROJECT_ID variable to the repository}"
+
+          # Each file states its own relations, so a loader never lists a mod
+          # that does not exist for it. Slug plus project ID, which the Upload
+          # API takes for an exact match; the ID is a JSON number (as a string
+          # the API rejects the whole upload). Types: requiredDependency,
+          # optionalDependency, embeddedLibrary, tool, incompatible.
+          FABRIC_API='{"slug": "fabric-api", "projectID": 306612, "type": "requiredDependency"}'
+          case "$LOADER" in
+            fabric)   LOADER_NAME=Fabric;   RELATIONS="[$FABRIC_API]" ;;
+            forge)    LOADER_NAME=Forge;    RELATIONS='[{"slug": "applied-energistics-2", "projectID": 223794, "type": "requiredDependency"}]' ;;
+            *) echo "Unknown loader $LOADER"; exit 1 ;;
+          esac
+
+          RELEASE_TYPE=release
+          if [[ "$COMMIT_MESSAGE" =~ \[curseforge\ (alpha|beta|release)\] ]]; then RELEASE_TYPE="${BASH_REMATCH[1]}"; fi
+          if [[ "$DISPATCH_TYPE" =~ ^(alpha|beta|release)$ ]]; then RELEASE_TYPE="$DISPATCH_TYPE"; fi
+
+          # The English part of changelogs/changelog-<version>.md (from the
+          # first "## " heading up to a "---" or <details> line), else the
+          # commit message without its first line and the markers, else a
+          # plain line.
+          CHANGELOG=""
+          file="changelogs/changelog-$MOD_VERSION.md"
+          if [ -f "$file" ]; then
+            CHANGELOG=$(awk '/^---[[:space:]]*$/ || /^<details>/{ exit } /^## /{ found=1 } found' "$file")
+          fi
+          if [ -z "$CHANGELOG" ]; then
+            CHANGELOG=$(printf '%s\n' "$COMMIT_MESSAGE" | tail -n +2 | sed -E 's/\[(curseforge|modrinth)[^]]*\]//g' | sed '/./,$!d')
+          fi
+          [ -n "$CHANGELOG" ] || CHANGELOG="$MOD_NAME $MOD_VERSION for $LOADER_NAME $MC."
+
+          # A version already on CurseForge (marked with a tag, see the upload
+          # below) is not uploaded again. The loader is part of the tag, so
+          # each loader's file is tracked on its own.
+          tag="curseforge-$LOADER-$MC-$MOD_VERSION"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null 2>&1; then
+            echo "$LOADER_NAME $MC $MOD_VERSION is already on CurseForge (tag $tag), not uploading it again"
+            exit 0
+          fi
+
+          jar="dist/$JAR_NAME-$MC-$MOD_VERSION-Forge.jar"
+          # "Example Mod 1.0.0 for NeoForge 1.21.1": the loader and Minecraft
+          # version keep every name unique across branches, which upload the
+          # same mod version each for its own Minecraft version.
+          name="$MOD_NAME $MOD_VERSION for $LOADER_NAME $MC"
+
+          # Relations only when there are some: the API refuses an empty
+          # projects list ("Array item count 0 is less than minimum count
+          # of 1") and with it the whole upload.
+          metadata=$(jq -nc \
+            --arg changelog "$CHANGELOG" \
+            --arg type "$RELEASE_TYPE" \
+            --arg name "$name" \
+            --arg mc "$MC" \
+            --arg loader "$LOADER_NAME" \
+            --arg java "Java $JAVA" \
+            --arg sides "$CURSEFORGE_SIDES" \
+            --argjson relations "$RELATIONS" \
+            '{changelog: $changelog, changelogType: "markdown", releaseType: $type, displayName: $name,
+              gameVersionNames: ([$mc, $java, $loader] + ($sides | split(",")))}
+              + (if ($relations | length) > 0 then {relations: {projects: $relations}} else {} end)')
+
+          # The tag goes up BEFORE the upload and comes back down if the upload
+          # fails. The other way round, an upload whose tag then failed to push
+          # got uploaded a second time by the next run, and a duplicate on
+          # CurseForge can only be removed by hand.
+          git tag "$tag"
+          git push origin "$tag"
+
+          echo "Uploading $jar to CurseForge as a $RELEASE_TYPE for $LOADER_NAME $MC"
+          if ! curl -sS --fail-with-body -X POST \
+            "https://minecraft.curseforge.com/api/projects/$CURSEFORGE_PROJECT_ID/upload-file" \
+            -H "X-Api-Token: $CURSEFORGE_TOKEN" \
+            --form-string "metadata=$metadata" -F "file=@$jar"; then
+            echo
+            echo "::error::The upload to CurseForge failed; removing tag $tag so a new run uploads it."
+            git push --delete origin "$tag" \
+              || echo "::error::Could not delete tag $tag: delete it by hand before running again."
+            exit 1
+          fi
+          echo
+
+  # Same as publish-curseforge, for Modrinth: [modrinth], [modrinth beta] or
+  # [modrinth alpha] in the commit message, or a manual run. Needs the
+  # MODRINTH_TOKEN secret (a personal access token with the "Create versions"
+  # scope) and the MODRINTH_PROJECT_ID variable (the project's ID or slug).
+  publish-modrinth:
+    needs: [build, release]
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success'
+      && (needs.release.result == 'success' || needs.release.result == 'skipped')
+      && startsWith(github.ref, 'refs/heads/Neo/')
+      && ((github.event_name == 'push' && contains(github.event.head_commit.message, '[modrinth'))
+      || (github.event_name == 'workflow_dispatch' && inputs.modrinth != 'none')) }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: modrinth-${{ github.ref }}-${{ matrix.loader }}
+      cancel-in-progress: false
+    permissions:
+      contents: write # needed to push the modrinth-* tags
+    strategy:
+      fail-fast: false
+      matrix:
+        loader: [forge]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The jars of the GitHub Release, not those of this run, which can have
+      # later changes: the same version is the same file everywhere.
+      - name: Download the released jar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          LOADER: ${{ matrix.loader }}
+          MOD_ID: ${{ needs.build.outputs.mod_id }}
+        run: gh release download "$TAG" --dir dist --pattern "*.jar"
+
+      - name: Publish to Modrinth
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          MODRINTH_PROJECT_ID: ${{ vars.MODRINTH_PROJECT_ID }}
+          USER_AGENT: ${{ github.repository }} (GitHub Actions)
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          DISPATCH_TYPE: ${{ inputs.modrinth }}
+          MOD_ID: ${{ needs.build.outputs.mod_id }}
+          MOD_NAME: ${{ needs.build.outputs.mod_name }}
+          JAR_NAME: ${{ needs.build.outputs.jar_name }}
+          MOD_VERSION: ${{ needs.build.outputs.mod_version }}
+          MC: ${{ needs.build.outputs.minecraft_version }}
+          LOADER: ${{ matrix.loader }}
+        run: |
+          set -euo pipefail
+          : "${MODRINTH_TOKEN:?Add the MODRINTH_TOKEN secret to the repository}"
+          : "${MODRINTH_PROJECT_ID:?Add the MODRINTH_PROJECT_ID variable to the repository}"
+
+          # Each version states its own dependencies. project_id is the
+          # project's ID (not its slug); dependency_type is required,
+          # optional, incompatible or embedded. P7dR8mSH is Fabric API.
+          FABRIC_API='{"project_id": "P7dR8mSH", "dependency_type": "required"}'
+          case "$LOADER" in
+            fabric)   LOADER_NAME=Fabric;   DEPENDENCIES="[$FABRIC_API]" ;;
+            forge)    LOADER_NAME=Forge;    DEPENDENCIES="[]" ;;
+            *) echo "Unknown loader $LOADER"; exit 1 ;;
+          esac
+
+          RELEASE_TYPE=release
+          if [[ "$COMMIT_MESSAGE" =~ \[modrinth\ (alpha|beta|release)\] ]]; then RELEASE_TYPE="${BASH_REMATCH[1]}"; fi
+          if [[ "$DISPATCH_TYPE" =~ ^(alpha|beta|release)$ ]]; then RELEASE_TYPE="$DISPATCH_TYPE"; fi
+
+          # Same changelog rules as publish-curseforge.
+          CHANGELOG=""
+          file="changelogs/changelog-$MOD_VERSION.md"
+          if [ -f "$file" ]; then
+            CHANGELOG=$(awk '/^---[[:space:]]*$/ || /^<details>/{ exit } /^## /{ found=1 } found' "$file")
+          fi
+          if [ -z "$CHANGELOG" ]; then
+            CHANGELOG=$(printf '%s\n' "$COMMIT_MESSAGE" | tail -n +2 | sed -E 's/\[(curseforge|modrinth)[^]]*\]//g' | sed '/./,$!d')
+          fi
+          [ -n "$CHANGELOG" ] || CHANGELOG="$MOD_NAME $MOD_VERSION for $LOADER_NAME $MC."
+
+          tag="modrinth-$LOADER-$MC-$MOD_VERSION"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null 2>&1; then
+            echo "$LOADER_NAME $MC $MOD_VERSION is already on Modrinth (tag $tag), not uploading it again"
+            exit 0
+          fi
+
+          jar="dist/$JAR_NAME-$MC-$MOD_VERSION-Forge.jar"
+          data=$(jq -nc \
+            --arg project "$MODRINTH_PROJECT_ID" \
+            --arg name "$MOD_NAME $MOD_VERSION for $LOADER_NAME $MC" \
+            --arg number "$MOD_VERSION+mc$MC-$LOADER" \
+            --arg changelog "$CHANGELOG" \
+            --arg type "$RELEASE_TYPE" \
+            --arg mc "$MC" \
+            --arg loader "$LOADER" \
+            --argjson dependencies "$DEPENDENCIES" \
+            '{project_id: $project, name: $name, version_number: $number, changelog: $changelog,
+              version_type: $type, game_versions: [$mc], loaders: [$loader],
+              dependencies: $dependencies, featured: true, file_parts: ["file"], primary_file: "file"}')
+
+          # Tag first, removed again on failure: see publish-curseforge.
+          git tag "$tag"
+          git push origin "$tag"
+
+          echo "Uploading $jar to Modrinth as a $RELEASE_TYPE for $LOADER_NAME $MC"
+          if ! curl -sS --fail-with-body -X POST "https://api.modrinth.com/v2/version" \
+            -H "Authorization: $MODRINTH_TOKEN" \
+            -H "User-Agent: $USER_AGENT" \
+            --form-string "data=$data" -F "file=@$jar"; then
+            echo
+            echo "::error::The upload to Modrinth failed; removing tag $tag so a new run uploads it."
+            git push --delete origin "$tag" \
+              || echo "::error::Could not delete tag $tag: delete it by hand before running again."
+            exit 1
+          fi
+          echo
